@@ -8,7 +8,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
 type Provider = string;
-type LimitsResult = { ok: true; output: string; status: string } | { ok: false; error: string };
+type FooterStatus = string | ((modelId: string) => string | undefined);
+type LimitsResult = { ok: true; output: string; status: FooterStatus } | { ok: false; error: string };
 
 const execFileAsync = promisify(execFile);
 const FOOTER_REFRESH_MS = 60_000;
@@ -455,6 +456,7 @@ const agyUsageSchema = Type.Object({
       groups: Type.Array(Type.Object({
         name: Type.String(),
         buckets: Type.Array(Type.Object({
+          id: Type.Optional(Type.String()),
           name: Type.String(),
           remaining_fraction: Type.Number({ minimum: 0, maximum: 1 }),
           reset_time: Type.Optional(Type.String()),
@@ -482,14 +484,12 @@ async function fetchAntigravityLimits(pi: ExtensionAPI, signal?: AbortSignal): P
   }
 
   const lines = ["📈 Account limits (Google Antigravity)"];
-  const remaining: string[] = [];
   for (const group of data.command.data.groups) {
     if (!group.buckets.length) continue;
     lines.push("", group.name);
     for (const bucket of group.buckets) {
       const left = bucket.remaining_fraction * 100;
       const t = usageTone(left);
-      remaining.push(`${bucket.name} ${left.toFixed(0)}%`);
       lines.push(`${t.icon} ${bucket.name}: ${bar(left, 24, t.fill)}`);
       // agy reports the Unix epoch when no reset is scheduled.
       if (bucket.reset_time && Date.parse(bucket.reset_time) > 0) {
@@ -497,8 +497,23 @@ async function fetchAntigravityLimits(pi: ExtensionAPI, signal?: AbortSignal): P
       }
     }
   }
-  if (!remaining.length) return { ok: false, error: "No Antigravity quota windows in response." };
-  return { ok: true, output: lines.join("\n"), status: `Antigravity remaining · ${remaining.join(" · ")}` };
+  if (lines.length === 1) return { ok: false, error: "No Antigravity quota windows in response." };
+
+  const buckets = data.command.data.groups.flatMap((group) => group.buckets);
+  const status = (modelId: string) => {
+    let pool: string;
+    if (/^(gemini-|orchestrator(?:-|$))/.test(modelId)) pool = "gemini";
+    else if (/^(claude|gpt)-/.test(modelId)) pool = "3p";
+    else return undefined;
+
+    const remaining = [];
+    for (const [window, label] of [["5h", "5h"], ["weekly", "7d"]]) {
+      const bucket = buckets.find((b) => b.id === `${pool}-${window}`);
+      if (bucket) remaining.push(`${label} ${(bucket.remaining_fraction * 100).toFixed(0)}%`);
+    }
+    if (remaining.length) return `Antigravity remaining · ${remaining.join(" · ")}`;
+  };
+  return { ok: true, output: lines.join("\n"), status };
 }
 
 type UsageTotals = {
@@ -638,26 +653,43 @@ export default function usageCommand(pi: ExtensionAPI) {
   ]);
 
   let visibleQuotaChecks = 0;
-  let footerCheck: { provider: Provider; controller: AbortController; retryAt: number } | undefined;
+  type FooterCheck = { provider: Provider; modelId: string; controller: AbortController; retryAt: number; status?: FooterStatus };
+  let footerCheck: FooterCheck | undefined;
+
+  const displayFooter = (ctx: ExtensionContext, { status, modelId }: FooterCheck) => {
+    ctx.ui.setStatus("pi-usage", typeof status === "function" ? status(modelId) : status);
+  };
 
   const refreshFooter = (_event: unknown, ctx: ExtensionContext) => {
     if (!ctx.hasUI || ("mode" in ctx && ctx.mode !== "tui")) return;
-    const provider = ctx.model?.provider;
-    if (footerCheck && footerCheck.provider !== provider) {
+    const model = ctx.model;
+    if (footerCheck && footerCheck.provider !== model?.provider) {
       footerCheck.controller.abort();
       footerCheck = undefined;
       ctx.ui.setStatus("pi-usage", undefined);
     }
-    if (!provider || (footerCheck && Date.now() < footerCheck.retryAt)) return;
-    const fetchLimits = quotaProviders.get(provider);
+    if (!model) return;
+    if (footerCheck && footerCheck.modelId !== model.id) {
+      footerCheck.modelId = model.id;
+      displayFooter(ctx, footerCheck);
+    }
+    if (footerCheck && Date.now() < footerCheck.retryAt) return;
+    const fetchLimits = quotaProviders.get(model.provider);
     if (!fetchLimits) return;
 
-    const check = { provider, controller: new AbortController(), retryAt: Infinity };
+    const check: FooterCheck = {
+      provider: model.provider,
+      modelId: model.id,
+      controller: new AbortController(),
+      retryAt: Infinity,
+      status: footerCheck?.status,
+    };
     footerCheck = check;
-    const display = (status: string | undefined) => {
+    const display = (status: FooterStatus | undefined) => {
       if (footerCheck !== check) return;
       check.retryAt = Date.now() + FOOTER_REFRESH_MS;
-      ctx.ui.setStatus("pi-usage", status);
+      check.status = status;
+      displayFooter(ctx, check);
     };
     void fetchLimits(check.controller.signal).then(
       (result) => display(result.ok ? result.status : undefined),
